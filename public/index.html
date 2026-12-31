@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0f1115">
+<title>CutStudio</title>
+<link rel="manifest" href="manifest.json">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <strong>Cut<span>Studio</span></strong>
+  <input id="name" value="My video" aria-label="Project name">
+  <button id="newBtn">New</button>
+  <button id="save">Save</button>
+  <button id="open">Open</button>
+  <button id="exportBtn" class="primary">Export</button>
+</header>
+<main>
+  <aside id="library">
+    <nav id="tabs">
+      <button data-tab="media" class="on">Media</button><button data-tab="templates">Templates</button>
+      <button data-tab="captions">Captions</button><button data-tab="backgrounds">Background</button><button data-tab="text">Text</button>
+      <button data-tab="filters">Filters</button><button data-tab="effects">Effects</button>
+      <button data-tab="transitions">Transitions</button><button data-tab="stickers">Stickers</button>
+      <button data-tab="audio">Audio</button><button data-tab="tools">Tools</button>
+    </nav>
+    <div id="media">
+      <label class="btn primary">+ Import
+        <input id="file" type="file" multiple hidden>
+      </label>
+      <button id="addText">+ Title</button>
+      <div id="bin"><p class="hint">Import video, music or photos. Tap a file to add it to the timeline.</p></div>
+    </div>
+    <div id="cards" hidden></div>
+  </aside>
+  <section id="stage">
+    <div id="screen"><canvas id="canvas"></canvas></div>
+    <div id="transport">
+      <button id="play" aria-label="Play or pause">▶</button>
+      <span class="hint" title="Export always uses your original files">Light preview</span>
+      <span id="time">0:00.0 / 0:00.0</span>
+      <select id="ratio" aria-label="Aspect ratio">
+        <option value="16:9">16:9 YouTube</option><option value="9:16">9:16 Reels / TikTok</option>
+        <option value="1:1">1:1 Square</option><option value="4:5">4:5 Instagram</option><option value="4:3">4:3</option><option value="3:2">3:2</option><option value="21:9">21:9 Wide</option><option value="3:4">3:4</option><option value="2:1">2:1</option><option value="2.35:1">2.35:1 Cinema</option>
+      </select>
+      <input id="bg" type="color" value="#000000" title="Background colour" aria-label="Background colour">
+    </div>
+  </section>
+  <aside id="props"></aside>
+</main>
+<footer>
+  <div id="tools">
+    <button id="split">✂ Split</button>
+    <button id="dup">⧉ Duplicate</button>
+    <button id="paste">📋 Paste</button>
+    <button id="del">🗑 Delete</button>
+    <button id="undo">↶ Undo</button>
+    <button id="redo">↷ Redo</button>
+    <input id="zoom" type="range" min="10" max="200" value="50" aria-label="Timeline zoom">
+  </div>
+  <div id="scroll"><div id="timeline"></div></div>
+  <div id="pexelsCredit"><a href="https://www.pexels.com" target="_blank" rel="noopener">Photos provided by Pexels</a><img src="https://images.pexels.com/lib/api/pexels-white.png" alt="Pexels" height="14"></div>
+</footer>
+<dialog id="dlg">
+  <h3 id="dlgTitle">Export video</h3>
+  <label>Resolution
+    <select id="quality">
+      <option value="auto" selected>Auto: same as my video (recommended)</option>
+      <option value="480">480p</option><option value="720">HD 720p</option><option value="1080">Full HD 1080p</option>
+      <option value="1440">2K 1440p</option><option value="2160">4K 2160p</option>
+      <option value="4320">8K 4320p (very slow)</option>
+    </select>
+  </label>
+  <label id="rateRow">Picture quality
+    <select id="bitrate"><option value="best" selected>Best (large file)</option><option value="high">High</option><option value="small">Small file</option></select>
+  </label>
+  <label id="formatRow">File type
+    <select id="format"><option value="mp4">MP4 video</option><option value="mov">MOV video</option><option value="mp3">MP3 audio only</option></select>
+  </label>
+  <label id="codecRow">Codec
+    <select id="codec"><option value="h264">H.264 (plays everywhere)</option><option value="h265">H.265 (smaller, slower)</option></select>
+  </label>
+  <label id="fpsRow">Frames per second
+    <select id="fps"><option value="auto" selected>Auto: same as my video</option><option>24</option><option>25</option><option>30</option><option>50</option><option>60</option><option>120</option></select>
+  </label>
+  <label class="row"><input id="sharpen" type="checkbox"> Sharpen (helps when upscaling)</label>
+  <label class="row" id="noiseRow" hidden><input id="denoise" type="checkbox" checked> Reduce noise / grain</label>
+  <label class="row" id="duckRow"><input id="duck" type="checkbox"> Lower music when the video has sound</label>
+  <progress id="bar" max="1" value="0" hidden></progress>
+  <p id="status"></p>
+  <div class="row">
+    <button id="go" class="primary">Start export</button>
+    <button id="close">Close</button>
+  </div>
+</dialog>
+<input id="srt" type="file" accept=".srt" hidden>
+<div id="toast" role="status"></div>
+<script src="shared.js"></script>
+<script src="app.js"></script>
+<script src="/ai-editor/client.js"></script>
+</body>
+</html>
