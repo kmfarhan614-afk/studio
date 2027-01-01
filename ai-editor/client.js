@@ -68,7 +68,7 @@
         if (b - a >= 0.2) fn(k.at + a - k.from, b - a);
       }
     };
-    for (const s of plan.titles || []) place(s, (start, duration) => add('text', { start, duration, text: String(s.text), style: s.style, color: '', size: 0.08, y: -0.3, anim: 'pop', animOut: 'fade' }));
+    for (const s of plan.titles || []) place(s, (start, duration) => add('text', { start, duration, text: String(s.text), style: TEXT_STYLES[s.style] ? s.style : 'Classic', color: '', size: 0.08, y: -0.3, anim: 'pop', animOut: 'fade' }));
     for (const s of (plan.captions || []).slice(0, 180)) place(s, (start, duration) => add('text', { start, duration, text: String(s.text), style: 'Black Box', color: '', size: 0.05, y: 0.35 }));
     for (const b of plan.broll || []) {
       project.media[b.media.id] = b.media;

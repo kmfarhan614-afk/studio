@@ -1,3 +1,4 @@
+require('dotenv').config();
 const express = require('express');
 const multer = require('multer');
 const { spawn, execFile, execFileSync } = require('child_process');
@@ -5,7 +6,10 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const os = require('os');
+const { Readable } = require('stream');
 const FX = require('./public/shared.js');
+
+const safeRm = target => { try { fs.rmSync(target, { recursive: true, force: true }); } catch {} };
 
 // Use the computer's own FFmpeg if it has one, otherwise the copy that "npm install" downloaded.
 function tool(envName, pkg, name) {
@@ -20,12 +24,22 @@ const FFMPEG = tool('FFMPEG_PATH', 'ffmpeg-static', 'ffmpeg');
 const FFPROBE = tool('FFPROBE_PATH', 'ffprobe-static', 'ffprobe');
 let version = 0;
 try {
-  const found = /version n?(\d+)\./.exec(execFileSync(FFMPEG, ['-version']).toString());
-  version = found ? Number(found[1]) : 99; // development builds have no number
-} catch { console.error('FFmpeg was not found. Run "npm install" again with the internet on, or install FFmpeg.'); process.exit(1); }
+  const found = /version n?(\d+)/i.exec(execFileSync(FFMPEG, ['-version']).toString());
+  version = found ? Number(found[1]) : 0;
+} catch { console.error('FFmpeg was not found. Set FFMPEG_PATH or run "npm install" again with the internet on.'); process.exit(1); }
+try { execFileSync(FFPROBE, ['-version'], { stdio: 'ignore' }); }
+catch { console.error('FFprobe was not found. Set FFPROBE_PATH or install FFmpeg.'); process.exit(1); }
+if (version && version < 5) console.warn('FFmpeg ' + version + ' is old; some effects (e.g. pixel) need 5.1 or newer.');
 
-const PORT = Number(process.env.PORT) || 3000;
-const HOST = process.env.HOST || '127.0.0.1';
+const CLOUD = Boolean(process.env.RENDER || process.env.RAILWAY_ENVIRONMENT || process.env.DOCKER || process.env.PORT);
+const PORT = process.env.PORT === undefined ? 3000 : Number(process.env.PORT);
+if (!Number.isInteger(PORT) || PORT < 0 || PORT > 65535) { console.error('Invalid PORT: ' + process.env.PORT); process.exit(1); }
+const bindable = h => ['127.0.0.1', 'localhost', '0.0.0.0', '::'].includes(h) || /^(\d{1,3}\.){3}\d{1,3}$/.test(h);
+let HOST = process.env.BIND_HOST || process.env.HOST || (CLOUD ? '0.0.0.0' : '127.0.0.1');
+if (!bindable(HOST)) {
+  console.warn('Ignoring non-bindable HOST="' + HOST + '"; set BIND_HOST to override.');
+  HOST = CLOUD ? '0.0.0.0' : '127.0.0.1';
+}
 const KEY = process.env.ACCESS_KEY || '';
 if (HOST !== '127.0.0.1' && HOST !== 'localhost' && !KEY) {
   console.error('Set ACCESS_KEY (a password) before opening the app to your network.');
@@ -35,20 +49,49 @@ if (HOST !== '127.0.0.1' && HOST !== 'localhost' && !KEY) {
 const DATA = process.env.DATA_DIR || path.join(__dirname, 'data');
 const DIRS = Object.fromEntries(['media', 'exports', 'projects', 'tmp'].map(n => [n, path.join(DATA, n)]));
 Object.values(DIRS).forEach(d => fs.mkdirSync(d, { recursive: true }));
+for (const f of fs.readdirSync(DIRS.tmp)) safeRm(path.join(DIRS.tmp, f));
+
+process.on('unhandledRejection', e => console.error('Unhandled rejection:', e));
+process.on('uncaughtException', e => console.error('Uncaught exception:', e));
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '60mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 app.get('/api/health', (req, res) => { res.set('Access-Control-Allow-Origin', '*'); res.json({ app: 'cutstudio', version: 6 }); });
 
+const hash = s => crypto.createHash('sha256').update(String(s)).digest();
+const secureCookie = req => req.secure || process.env.NODE_ENV === 'production';
+
+const loginFails = new Map();
+app.post('/api/login', (req, res) => {
+  if (!KEY) return res.status(400).json({ error: 'This server has no access key set.' });
+  const now = Date.now(), hits = (loginFails.get(req.ip) || []).filter(t => now - t < 60000);
+  if (hits.length >= 10) return res.status(429).json({ error: 'Too many login attempts. Wait a minute and try again.' });
+  const given = typeof req.body?.key === 'string' ? req.body.key : '';
+  if (!crypto.timingSafeEqual(hash(given), hash(KEY))) {
+    hits.push(now); loginFails.set(req.ip, hits);
+    return res.status(401).json({ error: 'Wrong access key' });
+  }
+  loginFails.delete(req.ip);
+  res.cookie('key', KEY, { httpOnly: true, sameSite: 'strict', secure: secureCookie(req), path: '/', maxAge: 30 * 24 * 60 * 60 * 1000 });
+  res.json({ ok: true });
+});
+
 // Password check for every API and media request.
+const authFails = new Map();
 app.use(['/api', '/media', '/exports'], (req, res, next) => {
   if (!KEY) return next();
   const cookie = /(?:^|;\s*)key=([^;]*)/.exec(req.headers.cookie || '');
-  const given = req.headers['x-key'] || (cookie && decodeURIComponent(cookie[1])) || '';
-  const hash = s => crypto.createHash('sha256').update(String(s)).digest();
-  if (crypto.timingSafeEqual(hash(given), hash(KEY))) return next();
+  let fromCookie = '';
+  if (cookie) { try { fromCookie = decodeURIComponent(cookie[1]); } catch { fromCookie = cookie[1]; } }
+  const given = req.headers['x-key'] || fromCookie || '';
+  if (crypto.timingSafeEqual(hash(given), hash(KEY))) { authFails.delete(req.ip); return next(); }
+  const now = Date.now(), hits = (authFails.get(req.ip) || []).filter(t => now - t < 60000);
+  hits.push(now);
+  authFails.set(req.ip, hits);
+  if (hits.length > 15) return res.status(429).json({ error: 'Too many attempts. Wait a minute and try again.' });
   res.status(401).json({ error: 'Wrong access key' });
 });
 
@@ -63,23 +106,32 @@ const IMAGE = /^(image2|png_pipe|jpeg_pipe|webp_pipe|bmp_pipe|tiff_pipe)$/;
 function probe(file) {
   return new Promise((resolve, reject) => {
     execFile(FFPROBE, ['-v', 'error', '-protocol_whitelist', 'file', '-show_format', '-show_streams', '-of', 'json', file],
-      { maxBuffer: 10e6 }, (err, out) => err ? reject(err) : resolve(JSON.parse(out)));
+      { maxBuffer: 10e6, timeout: 120000 }, (err, out) => {
+        if (err) return reject(err);
+        try { resolve(JSON.parse(out)); } catch (e) { reject(e); }
+      });
   });
 }
 
-function convert(input, output, options) {
+function convert(input, output, options, inputOptions = []) {
   return new Promise((resolve, reject) => {
-    execFile(FFMPEG, ['-y', '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-i', input, ...options, output],
-      { maxBuffer: 10e6 }, (err, _, stderr) => err ? reject(new Error(String(stderr).slice(-1500))) : resolve());
+    execFile(FFMPEG, ['-y', '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', ...inputOptions, '-i', input, ...options, output],
+      { maxBuffer: 2e6, timeout: 1800000 }, (err, _, stderr) => err ? reject(new Error(String(stderr).slice(-1500))) : resolve());
   });
 }
+
+const cleanError = s => String(s || '').replace(/[A-Za-z]:\\[^\s"']+/g, '').replace(/\/[\w.-]+\/[\w.-]+\//g, '').slice(0, 300);
 
 const rate = r => { const [n, d] = String(r).split('/').map(Number); return n && d ? n / d : 0; };
 
 async function importFile(file, originalName) {
   const made = [];
   try {
-    const info = await probe(file).catch(() => { throw new Error('This file is damaged or is not a video, photo or music file.'); });
+    let info;
+    try { info = await probe(file); }
+    catch (e) { throw new Error(e.code === 'ENOENT' || /FFprobe|ENOENT/i.test(e.message)
+      ? 'The media tool (FFprobe) is missing on the server.'
+      : 'This file is damaged or is not a video, photo or music file.'); }
     const format = info.format.format_name.split(',')[0];
     if (!FORMATS.has(format)) throw new Error('This file type is not supported.');
     const image = IMAGE.test(format);
@@ -105,11 +157,14 @@ async function importFile(file, originalName) {
         await convert(original, path.join(DIRS.media, id), ['-frames:v', '1']);
       }
     } else if (kind === 'video') {
-      preview = uuid + '-preview.mp4';
-      made.push(path.join(DIRS.media, preview));
-      await convert(original, path.join(DIRS.media, preview), ['-map', '0:V:0', '-map', '0:a:0?',
-        '-vf', "scale=w='if(gt(iw,ih),-2,min(720,iw))':h='if(gt(iw,ih),min(720,ih),-2)',scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p",
-        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24', '-g', '30', '-c:a', 'aac', '-ac', '2', '-ar', '48000', '-movflags', '+faststart']);
+      const playable = /mp4/.test(format) && v.codec_name === 'h264' && (!a || a.codec_name === 'aac');
+      if (!playable) {
+        preview = uuid + '-preview.mp4';
+        made.push(path.join(DIRS.media, preview));
+        await convert(original, path.join(DIRS.media, preview), ['-map', '0:V:0', '-map', '0:a:0?',
+          '-vf', "scale=w='if(gt(iw,ih),-2,min(720,iw))':h='if(gt(iw,ih),min(720,ih),-2)',scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p",
+          '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '24', '-g', '30', '-c:a', 'aac', '-ac', '2', '-ar', '48000', '-movflags', '+faststart']);
+      }
     } else {
       preview = uuid + '-preview.m4a';
       made.push(path.join(DIRS.media, preview));
@@ -126,9 +181,9 @@ async function importFile(file, originalName) {
     return meta;
   } catch (e) {
     console.error(e.message);
-    [file, ...made].forEach(f => fs.rmSync(f, { force: true }));
-    const known = /^(This|No) /.test(e.message);
-    throw new Error(known ? e.message : 'Could not convert this file. See the server window.');
+    [file, ...made].forEach(safeRm);
+    const known = /^(This|No|The media tool) /.test(e.message);
+    throw new Error(known ? e.message : 'Could not process this file: ' + cleanError(e.message));
   }
 }
 
@@ -144,20 +199,43 @@ app.use('/exports', express.static(DIRS.exports));
 
 // ---------- Projects ----------
 const projectFile = name => {
-  const safe = String(name).replace(/[^\p{L}\p{N} _-]/gu, '').trim().slice(0, 60);
-  return safe ? path.join(DIRS.projects, safe + '.json') : null;
+  const raw = String(name || '').trim().slice(0, 120);
+  const safe = raw.replace(/[^\p{L}\p{N} _-]/gu, '').trim().slice(0, 60);
+  if (!safe) return null;
+  const final = safe === raw ? safe : `${safe}-${crypto.createHash('sha1').update(raw).digest('hex').slice(0, 6)}`;
+  return path.join(DIRS.projects, final + '.json');
 };
 app.get('/api/projects', (req, res) =>
   res.json(fs.readdirSync(DIRS.projects).filter(f => f.endsWith('.json')).map(f => f.slice(0, -5))));
 app.get('/api/projects/:name', (req, res) => {
   const f = projectFile(req.params.name);
   if (!f || !fs.existsSync(f)) return res.status(404).json({ error: 'Not found' });
-  res.type('json').send(fs.readFileSync(f));
+  try { res.json(JSON.parse(fs.readFileSync(f, 'utf8'))); }
+  catch { res.status(500).json({ error: 'This saved project is damaged and cannot be opened.' }); }
 });
 app.put('/api/projects/:name', (req, res) => {
   const f = projectFile(req.params.name);
   if (!f) return res.status(400).json({ error: 'Bad name' });
-  fs.writeFileSync(f, JSON.stringify(req.body));
+  if (!req.is('application/json') || !req.body || !Array.isArray(req.body.clips) || !req.body.media || typeof req.body.media !== 'object') {
+    return res.status(400).json({ error: 'Invalid project data' });
+  }
+  const tmp = f + '.tmp';
+  try { fs.writeFileSync(tmp, JSON.stringify(req.body)); fs.renameSync(tmp, f); }
+  catch (e) { safeRm(tmp); return res.status(500).json({ error: 'Could not save project: ' + cleanError(e.message) }); }
+  res.json({ ok: true });
+});
+app.delete('/api/projects/:name', (req, res) => {
+  const f = projectFile(req.params.name);
+  if (!f || !fs.existsSync(f)) return res.status(404).json({ error: 'Not found' });
+  safeRm(f);
+  res.json({ ok: true });
+});
+app.delete('/api/media/:id', (req, res) => {
+  let meta;
+  try { meta = loadMedia(req.params.id); } catch (e) { return res.status(400).json({ error: e.message }); }
+  const base = path.join(DIRS.media, req.params.id);
+  const preview = meta && meta.preview && meta.preview !== req.params.id ? path.join(DIRS.media, path.basename(String(meta.preview))) : null;
+  safeRm(base); safeRm(base + '.json'); if (preview) safeRm(preview);
   res.json({ ok: true });
 });
 
@@ -170,9 +248,10 @@ const f3 = n => n.toFixed(3);
 
 function loadMedia(id) {
   if (!/^[0-9a-f-]{36}(-image)?\.[a-z0-9]{2,5}$/.test(String(id))) throw new Error('Bad media id');
-  const file = path.join(DIRS.media, id);
-  if (!fs.existsSync(file)) throw new Error('A media file is missing. Import it again.');
-  return { ...JSON.parse(fs.readFileSync(file + '.json')), file };
+  const file = path.join(DIRS.media, id), sidecar = file + '.json';
+  if (!fs.existsSync(file) || !fs.existsSync(sidecar)) throw new Error('A media file is missing. Import it again.');
+  try { return { ...JSON.parse(fs.readFileSync(sidecar, 'utf8')), file }; }
+  catch { throw new Error('A media file is damaged. Import it again.'); }
 }
 
 // The same colour maths as the preview shader (see public/shared.js).
@@ -229,14 +308,24 @@ function buildArgs(body, work, outFile) {
   const p = body.project || {};
   const clips = Array.isArray(p.clips) ? p.clips.slice(0, 200) : [];
   if (!clips.length) throw new Error('The timeline is empty');
-  const used = clips.filter(c => c.track === 'video' || c.track === 'overlay').map(c => loadMedia(c.mediaId));
+  const TRACKS = new Set(['video', 'overlay', 'text', 'audio']);
+  for (const c of clips) {
+    if (!c || !TRACKS.has(c.track)) throw new Error('The project contains an invalid clip. Remove it and try again.');
+    if (c.trans && c.trans !== 'none' && !(c.trans in FX.TRANSITIONS)) c.trans = 'none';
+  }
+  const used = clips.filter(c => c.track === 'video' || c.track === 'overlay').map(c => {
+    const m = loadMedia(c.mediaId);
+    if (m.kind !== 'video' && m.kind !== 'image') throw new Error('A picture clip is not a video or photo. Replace it and try again.');
+    return m;
+  });
   // "auto": never go below the biggest source video or photo.
   const biggest = Math.max(0, ...used.map(m => Math.min(m.width, m.height)));
   const short = SIZES[body.quality] || Object.values(SIZES).find(v => v >= biggest) || (biggest ? 4320 : 1080);
   const [rw, rh] = RATIOS[p.ratio] || RATIOS['16:9'];
   const unit = short / Math.min(rw, rh);
   const even = n => Math.round(n / 2) * 2;
-  const W = even(rw * unit), H = even(rh * unit);
+  let W = even(rw * unit), H = even(rh * unit);
+  if (Math.max(W, H) > 7680) { const k = 7680 / Math.max(W, H); W = even(W * k); H = even(H * k); }
   const fps = [24, 25, 30, 50, 60, 120].includes(Number(body.fps)) ? Number(body.fps)
     : Math.round(Math.min(60, Math.max(0, ...used.map(m => m.fps || 0)))) || 30;
   const crf = { best: 15, high: 18, small: 23 }[body.bitrate] || 15;
@@ -425,25 +514,26 @@ app.post('/api/export', (req, res) => {
   let built;
   try { built = buildArgs(req.body, work, out); }
   catch (e) {
-    fs.rmSync(work, { recursive: true, force: true });
+    safeRm(work);
     return res.status(400).json({ error: e.message });
   }
-  startJob(res, id, built, out, work);
+  startJob(res, id, built, out, work, 'Export failed.');
 });
 
-// Turn one video into HD / 4K / 8K with noise clean-up and sharpening.
+// Turn one video into HD / 4K with noise clean-up and sharpening.
 app.post('/api/enhance', (req, res) => {
   if (running) return res.status(429).json({ error: 'Another export is running. Please wait.' });
   let media;
   try { media = loadMedia(req.body.mediaId); } catch (e) { return res.status(400).json({ error: e.message }); }
   if (media.kind !== 'video') return res.status(400).json({ error: 'Choose a video' });
+  if (media.duration > 600) return res.status(400).json({ error: 'Enhance works on clips up to 10 minutes. Cut a shorter clip first.' });
   const id = crypto.randomUUID();
   const out = path.join(DIRS.exports, id + '.mp4');
   const short = SIZES[req.body.quality] || 1080;
   const fl = [];
   if (req.body.denoise) fl.push('hqdn3d=1.5:1.5:6:6');
-  // Short side becomes the chosen size; the long side is capped at 8192.
-  fl.push(`scale=w='trunc(iw*sar*min(${short}/min(iw*sar\\,ih)\\,8192/max(iw*sar\\,ih))/2)*2':h='trunc(ih*min(${short}/min(iw*sar\\,ih)\\,8192/max(iw*sar\\,ih))/2)*2':flags=lanczos`, 'setsar=1');
+  // Short side becomes the chosen size; the long side is capped at 3840.
+  fl.push(`scale=w='trunc(iw*sar*min(${short}/min(iw*sar\\,ih)\\,3840/max(iw*sar\\,ih))/2)*2':h='trunc(ih*min(${short}/min(iw*sar\\,ih)\\,3840/max(iw*sar\\,ih))/2)*2':flags=lanczos`, 'setsar=1');
   if (req.body.sharpen) fl.push('unsharp=5:5:0.7:5:5:0');
   fl.push('format=yuv420p');
   const args = ['-y', '-nostdin', '-hide_banner', '-loglevel', 'error', '-progress', 'pipe:1',
@@ -452,17 +542,17 @@ app.post('/api/enhance', (req, res) => {
   const name = media.name.replace(/\.[^.]+$/, '') + ' enhanced.mp4';
   startJob(res, id, { args, total: media.duration || 1, after: async job => {
     const copy = path.join(DIRS.tmp, id + '.mp4');
-    fs.copyFileSync(out, copy);
-    job.media = await importFile(copy, name);
-  } }, out);
+    try { fs.copyFileSync(out, copy); job.media = await importFile(copy, name); }
+    finally { safeRm(copy); }
+  } }, out, null, 'Enhance failed.');
 });
 
 // One-tap tools. Each makes a NEW file in the library; the original is never changed.
-const voice = f => ({ audio: f });
+const voice = f => ({ audio: f, audioOnly: true });
 const TOOLS = {
-  reverse: { video: 'reverse', audio: 'areverse', limit: 60, label: 'reversed' },
+  reverse: { video: 'reverse', audio: 'areverse', limit: 8, label: 'reversed' },
   stabilize: { video: 'deshake=rx=32:ry=32:edge=mirror', label: 'stabilized' },
-  smooth: { video: 'setpts=2*PTS,minterpolate=fps=60:mi_mode=mci', audio: 'atempo=0.5', limit: 30, label: 'smooth slow', stretch: 2 },
+  smooth: { video: 'scale=w=min(iw\\,1920):h=-2,setpts=2*PTS,minterpolate=fps=60:mi_mode=mci', audio: 'atempo=0.5', limit: 10, label: 'smooth slow', stretch: 2 },
   extract: { audioOnly: true, label: 'sound' },
   denoise: { ...voice('afftdn=nf=-25'), label: 'less noise' },
   clearvoice: { ...voice('highpass=f=80,afftdn=nf=-25,acompressor=threshold=0.1:ratio=3,loudnorm=I=-16:TP=-1.5'), label: 'clear voice' },
@@ -484,7 +574,7 @@ app.post('/api/process', (req, res) => {
   if (!t && !freeze) return res.status(400).json({ error: 'Unknown tool' });
   if (media.kind === 'image' || (freeze && media.kind !== 'video')) return res.status(400).json({ error: 'Choose a video clip' });
   const isVideo = media.kind === 'video' && !freeze && !t.audioOnly;
-  if (t && !isVideo && !media.hasAudio) return res.status(400).json({ error: 'This clip has no sound' });
+  if (t && !media.hasAudio) return res.status(400).json({ error: 'This clip has no sound' });
   if (t && !isVideo && !t.audio && !t.audioOnly) return res.status(400).json({ error: 'This tool needs a video' });
   if (t && t.limit && media.duration > t.limit) return res.status(400).json({ error: `This tool works on clips up to ${t.limit} seconds. Cut a shorter file first.` });
 
@@ -505,7 +595,7 @@ app.post('/api/process', (req, res) => {
   }
   args.push(out);
   const name = `${media.name.replace(/\.[^.]+$/, '')} ${freeze ? 'freeze' : t.label}.${ext}`;
-  startJob(res, id, { args, total: (media.duration || 1) * ((t && t.stretch) || 1), after: keep(id, out, name) }, out);
+  startJob(res, id, { args, total: (media.duration || 1) * ((t && t.stretch) || 1), after: keep(id, out, name) }, out, null, 'Tool failed.');
 });
 
 const SOUNDS = {
@@ -524,7 +614,7 @@ app.post('/api/sfx/:name', async (req, res) => {
   try {
     await new Promise((ok, no) => execFile(FFMPEG, ['-y', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', SOUNDS[req.params.name], '-ar', '48000', file], e => e ? no(e) : ok()));
     res.json(await importFile(file, req.params.name + '.wav'));
-  } catch (e) { console.error(e.message); res.status(500).json({ error: 'Could not make this sound' }); }
+  } catch (e) { console.error(e.message); safeRm(file); res.status(500).json({ error: 'Could not make this sound' }); }
 });
 
 // ---------- Auto captions (free speech model that runs on this computer) ----------
@@ -533,15 +623,16 @@ const LANGUAGES = ['english', 'urdu', 'hindi', 'arabic', 'punjabi', 'pashto', 's
 const speech = {};
 async function transcriber(name) {
   if (!speech[name]) {
-    const lib = await import(process.env.CAPTION_LIB || '@huggingface/transformers');
+    const lib = await import('@huggingface/transformers');
     if (lib.env) lib.env.cacheDir = path.join(DATA, 'models');
     speech[name] = await lib.pipeline('automatic-speech-recognition', name, { dtype: 'q8' });
   }
   return speech[name];
 }
 
+let captionRunning = false;
 app.post('/api/captions', (req, res) => {
-  if (running) return res.status(429).json({ error: 'Another job is running. Please wait.' });
+  if (captionRunning) return res.status(429).json({ error: 'Captions are already being made. Please wait.' });
   let media;
   try { media = loadMedia(req.body.mediaId); } catch (e) { return res.status(400).json({ error: e.message }); }
   if (!media.hasAudio) return res.status(400).json({ error: 'This clip has no sound' });
@@ -549,29 +640,34 @@ app.post('/api/captions', (req, res) => {
   const model = MODELS[req.body.quality] || MODELS.fast;
   const language = LANGUAGES.includes(req.body.language) ? req.body.language : null;
   const id = crypto.randomUUID(), raw = path.join(DIRS.tmp, id + '.f32');
-  const job = { status: 'running', progress: 0.05 };
+  const job = { status: 'running', progress: 0.05, stage: 'Preparing audio…' };
   jobs.set(id, job);
-  running = true;
+  captionRunning = true;
   res.json({ id });
   (async () => {
     try {
-      await convert(media.file, raw, ['-ss', f3(start), '-t', f3(length), '-vn', '-ac', '1', '-ar', '16000', '-f', 'f32le']);
+      await convert(media.file, raw, ['-t', f3(length), '-vn', '-ac', '1', '-ar', '16000', '-f', 'f32le'], ['-ss', f3(start)]);
       const bytes = fs.readFileSync(raw);
       const samples = new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length - bytes.length % 4));
-      job.progress = 0.2;
+      job.progress = 0.2; job.stage = 'Loading speech model (first use downloads it)…';
       const run = await transcriber(model);
-      job.progress = 0.5;
+      job.progress = 0.5; job.stage = 'Listening to your clip…';
       const out = await run(samples, { return_timestamps: true, chunk_length_s: 30, stride_length_s: 5, task: 'transcribe', ...(language ? { language } : {}) });
-      job.captions = (out.chunks || []).map(c => ({ from: c.timestamp[0] || 0, to: c.timestamp[1] || length, words: String(c.text).trim() }))
-        .filter(c => c.words && c.to > c.from);
-      Object.assign(job, { status: 'done', progress: 1 });
+      let prev = 0;
+      job.captions = (out.chunks || []).map(c => {
+        const from = Math.max(prev, c.timestamp?.[0] ?? prev);
+        const to = Math.min(length, Math.max(from + 0.2, c.timestamp?.[1] ?? Math.min(length, from + 4)));
+        prev = to;
+        return { from, to, words: String(c.text).trim() };
+      }).filter(c => c.words);
+      Object.assign(job, { status: 'done', progress: 1, stage: 'Done' });
     } catch (e) {
       console.error(e);
       const missing = /Cannot find (package|module)/.test(e.message);
       Object.assign(job, { status: 'error', error: missing ? 'The caption tool is not installed. Run "npm install" again.'
-        : 'Auto captions failed. The first use needs internet to download the speech model. See the terminal.' });
-    } finally { running = false; fs.rmSync(raw, { force: true }); }
-  })();
+        : 'Auto captions failed: ' + cleanError(e.message) });
+    } finally { captionRunning = false; safeRm(raw); }
+  })().catch(e => { console.error('Captions job error:', e); captionRunning = false; safeRm(raw); });
 });
 
 // ---------- Text to speech (uses the voices already in Windows, Mac or Linux) ----------
@@ -586,8 +682,9 @@ function speak(textFile, out) {
   return run('espeak-ng', ['-f', textFile, '-w', out]);
 }
 app.post('/api/tts', async (req, res) => {
-  const text = String(req.body.text || '').trim().slice(0, 1000);
+  const text = String(req.body.text || '').trim();
   if (!text) return res.status(400).json({ error: 'Type some words first' });
+  if (text.length > 1000) return res.status(400).json({ error: 'Text is too long. Keep it under 1000 characters.' });
   const base = path.join(DIRS.tmp, crypto.randomUUID());
   const out = base + (process.platform === 'darwin' ? '.aiff' : '.wav');
   try {
@@ -596,24 +693,27 @@ app.post('/api/tts', async (req, res) => {
     res.json(await importFile(out, 'speech' + path.extname(out)));
   } catch (e) {
     console.error(e.message);
-    res.status(500).json({ error: 'No voice could be used on this computer. See the terminal.' });
-  } finally { fs.rmSync(base + '.txt', { force: true }); fs.rmSync(out, { force: true }); }
+    const hint = process.platform === 'linux' ? 'Install espeak-ng on the server (apt-get install espeak-ng).' : 'Check that a system voice is available.';
+    res.status(500).json({ error: 'No voice could be used on this server. ' + hint });
+  } finally { safeRm(base + '.txt'); safeRm(out); }
 });
 
 // Put a finished file into the media library.
 function keep(id, out, name) {
   return async job => {
     const copy = path.join(DIRS.tmp, id + path.extname(out));
-    fs.copyFileSync(out, copy);
-    job.media = await importFile(copy, name);
+    try { fs.copyFileSync(out, copy); job.media = await importFile(copy, name); }
+    finally { safeRm(copy); }
   };
 }
 
-function startJob(res, id, built, out, work) {
+const activeJobs = new Map();
+function startJob(res, id, built, out, work, label = 'Export failed.') {
   running = true;
   const job = { status: 'running', progress: 0, width: built.W, height: built.H };
   jobs.set(id, job);
   const ff = spawn(FFMPEG, built.args);
+  activeJobs.set(id, ff);
   let log = '';
   ff.stderr.on('data', d => { log = (log + d).slice(-3000); });
   ff.stdout.on('data', d => {
@@ -621,17 +721,28 @@ function startJob(res, id, built, out, work) {
     if (m) job.progress = Math.min(0.99, m[1] / 1e6 / built.total);
   });
   let ended = false;
+  const timer = setTimeout(() => { try { ff.kill('SIGKILL'); } catch {} }, 60 * 60 * 1000);
   const finish = async ok => {
     if (ended) return;
     ended = true;
-    if (ok && built.after) await built.after(job).catch(e => console.error(e.message));
-    running = false;
-    if (work) fs.rmSync(work, { recursive: true, force: true });
-    if (ok) Object.assign(job, { status: 'done', progress: 1, url: `/exports/${path.basename(out)}` });
-    else {
-      console.error(log);
-      fs.rmSync(out, { force: true });
-      Object.assign(job, { status: 'error', error: 'Export failed. See the server window for details.' });
+    clearTimeout(timer);
+    activeJobs.delete(id);
+    try {
+      if (ok && built.after) {
+        try { await built.after(job); }
+        catch (e) { console.error(e); ok = false; log = e.message; }
+      }
+      if (work) safeRm(work);
+      if (ok) Object.assign(job, { status: 'done', progress: 1, url: `/exports/${path.basename(out)}` });
+      else {
+        console.error(log);
+        safeRm(out);
+        const detail = log.split('\n').map(l => l.trim()).filter(l => l && !/[A-Za-z]:\\|\//.test(l)).pop();
+        Object.assign(job, { status: 'error', error: label + (detail ? ' ' + detail.slice(0, 180) : '') });
+      }
+    } finally {
+      running = false;
+      setTimeout(() => { if (jobs.get(id) === job && job.status !== 'running') jobs.delete(id); }, 30 * 60 * 1000).unref();
     }
   };
   ff.on('error', e => { log += e.message; finish(false); });
@@ -643,34 +754,41 @@ app.get('/api/export/:id', (req, res) => {
   const job = jobs.get(req.params.id);
   job ? res.json(job) : res.status(404).json({ error: 'Not found' });
 });
+app.post('/api/export/:id/cancel', (req, res) => {
+  const ff = activeJobs.get(req.params.id);
+  if (!ff) return res.status(404).json({ error: 'Not found' });
+  try { ff.kill('SIGKILL'); } catch {}
+  res.json({ ok: true });
+});
 
 require('./ai-editor/server')(app, { loadMedia, importFile, FFMPEG, DIRS });
 // Always answer with a readable reason, never an empty failure.
 app.use((err, req, res, next) => {
   console.error(err);
-  const reasons = { ENOSPC: 'The disk is full. Free some space and try again.', EPERM: 'Windows blocked the folder. Move the app to a folder like C:\\CutStudio.',
-    EACCES: 'No permission to write in this folder. Move the app to another folder.', ENOENT: 'The data folder is missing. Restart the app.',
+  const reasons = { ENOSPC: 'The disk is full. Free some space and try again.', EPERM: 'The server could not write this file. Move DATA_DIR to a writable folder.',
+    EACCES: 'No permission to write in this folder. Check DATA_DIR permissions.', ENOENT: 'The data folder is missing. Restart the app.',
     LIMIT_FILE_SIZE: 'This file is bigger than 8 GB.' };
-  res.status(500).json({ error: reasons[err.code] || `Server error: ${err.message}` });
+  const status = err.code === 'LIMIT_FILE_SIZE' || err.type === 'entity.too.large' ? 413 : (err.status || err.statusCode || 500);
+  const message = status < 500 ? (reasons[err.code] || err.message) : (reasons[err.code] || 'Server error. Please try again.');
+  res.status(status).json({ error: message });
 });
 
-// If the port is busy (for example an older copy is still open), use the next one.
-function start(port, triesLeft) {
-  const server = app.listen(port, HOST);
+function start() {
+  const server = app.listen(PORT, HOST);
   server.requestTimeout = 60 * 60 * 1000; // large uploads from phones can be slow
   server.once('error', e => {
-    if (e.code === 'EADDRINUSE' && triesLeft) return start(port + 1, triesLeft - 1);
-    console.error(e.message); process.exit(1);
+    console.error(e.code === 'EADDRINUSE' ? `Port ${PORT} is already in use. Close the other CutStudio instance (or set PORT) and try again.` : e.message);
+    process.exit(1);
   });
   server.once('listening', () => {
-    const url = `http://localhost:${port}`;
+    const url = `http://localhost:${PORT}`;
     console.log(`CutStudio is running: ${url}`);
     if (HOST === '0.0.0.0') {
       Object.values(os.networkInterfaces()).flat()
         .filter(i => i.family === 'IPv4' && !i.internal)
-        .forEach(i => console.log(`On your phone (same Wi-Fi): http://${i.address}:${port}`));
+        .forEach(i => console.log(`On your phone or tablet (same Wi-Fi): http://${i.address}:${PORT}`));
     }
     if (process.env.OPEN_BROWSER && process.platform === 'win32') execFile('cmd', ['/c', 'start', '', url]);
   });
 }
-start(PORT, 10);
+start();

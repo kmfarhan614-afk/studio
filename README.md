@@ -1,4 +1,4 @@
-# CutStudio - video editor (laptop + phone)
+# CutStudio - video editor (desktop + tablet + phone)
 
 ## Run it on your laptop
 1. Install **Node.js** (LTS): https://nodejs.org
@@ -11,7 +11,7 @@
    The first time needs internet: it downloads FFmpeg by itself.
 4. Open http://localhost:3000
 
-## Use it on your phone (same Wi-Fi as the laptop)
+## Use it on your phone or tablet (same Wi-Fi as the laptop)
 Choose your own long password.
 
 Windows PowerShell:
@@ -22,7 +22,7 @@ Mac / Linux:
 ```
 HOST=0.0.0.0 ACCESS_KEY=your-password npm start
 ```
-Open the address shown in the terminal on your phone. The laptop must stay on: it does the video processing.
+Open the address shown in the terminal on your phone or tablet. The layout reshapes itself for each screen size (canvas, tabs, properties, timeline and dialogs). The laptop must stay on: it does the video processing.
 Use this only on your home Wi-Fi, not public Wi-Fi. Do not put it on the internet as it is.
 
 ## Tools

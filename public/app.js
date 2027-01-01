@@ -28,21 +28,29 @@ async function checkServer() {
   try {
     const res = await fetch('/api/health');
     if (res.status === 401) return true; // server is there and wants the access key
-    return (await res.json()).app === 'cutstudio';
+    const d = await res.json().catch(() => null);
+    return !!(d && d.app === 'cutstudio');
   } catch { return false; }
 }
 
+let accessKeyPromise = null;
 async function api(url, options = {}) {
   const res = await fetch(url, options);
-  if (res.status === 401) {
-    const key = prompt('Enter the access key');
-    if (key) {
-      document.cookie = `key=${encodeURIComponent(key)};path=/;SameSite=Strict;max-age=2592000`;
-      return api(url, options);
-    }
-  }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `Request failed (code ${res.status}). ${NOT_RUNNING}`);
+  if (!res.ok) {
+    if (res.status === 401 && data.error === 'Wrong access key') {
+      if (!accessKeyPromise) accessKeyPromise = (async () => {
+        const key = prompt('Enter the access key');
+        if (!key) return false;
+        const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key }) });
+        if (!r.ok) { const e = await r.json().catch(() => ({})); toast(e.error || 'Wrong access key'); return false; }
+        return true;
+      })().finally(() => { accessKeyPromise = null; });
+      const ok = await accessKeyPromise;
+      if (ok) return api(url, options);
+    }
+    throw new Error(data.error || `Request failed (code ${res.status}). ${NOT_RUNNING}`);
+  }
   return data;
 }
 
@@ -52,7 +60,8 @@ function commit() { past.push(snapshot()); if (past.length > 100) past.shift(); 
 function travel(from, to) {
   if (!from.length) return;
   to.push(snapshot());
-  Object.assign(project, JSON.parse(from.pop()));
+  try { Object.assign(project, JSON.parse(from.pop())); }
+  catch { toast('Could not undo/redo this step.'); return; }
   refresh();
 }
 
@@ -107,18 +116,23 @@ function remove() {
 }
 
 // ---------- Preview ----------
+function mediaUrl(id) { return '/media/' + encodeURIComponent(String(id || '')); }
+
 function player(c) {
   const m = project.media[c.mediaId];
   if (!m) return null;
   let el = players.get(c.id);
   if (!el) {
-    if (m.kind === 'image') { el = new Image(); el.onload = draw; }
-    else {
-      el = document.createElement(m.kind);
-      el.preload = 'auto'; el.playsInline = true;
+    if (m.kind === 'image') {
+      el = new Image(); el.onload = draw;
+      el.onerror = () => { players.delete(c.id); toast('A photo could not be loaded.'); };
+    } else {
+      el = document.createElement(m.kind === 'audio' ? 'audio' : 'video');
+      el.preload = 'auto'; el.playsInline = true; el.crossOrigin = 'anonymous';
       el.addEventListener('seeked', draw); el.addEventListener('loadeddata', draw);
+      el.addEventListener('error', () => { players.delete(c.id); toast('A media file could not be loaded.'); });
     }
-    el.src = '/media/' + (m.preview || c.mediaId);
+    el.src = mediaUrl(m.preview || c.mediaId);
     players.set(c.id, el);
   }
   return el;
@@ -126,22 +140,24 @@ function player(c) {
 
 function syncPlayers() {
   const info = FX.layout(project.clips);
-  const shown = c => time >= c.start && time < c.start + c.duration + info[c.id].hold;
+  const shown = c => time >= c.start && time < c.start + c.duration + (info[c.id]?.hold || 0);
   for (const c of project.clips) {
     if (c.track === 'text') continue;
     const el = player(c);
     if (!el || el.tagName === 'IMG') continue;
+    const m = project.media[c.mediaId];
+    if (!m) continue;
     if (!shown(c)) { if (!el.paused) el.pause(); continue; }
-    const want = Math.min(c.offset + (time - c.start) * c.speed, (project.media[c.mediaId].duration || 1e9) - 0.04);
+    const want = Math.min((c.offset || 0) + (time - c.start) * (c.speed || 1), (m.duration || 1e9) - 0.04);
     const past = time >= c.start + c.duration; // only held under a transition
-    el.playbackRate = c.speed;
-    el.volume = past ? 0 : Math.min(1, c.volume * soundAlpha(c));
-    if (Math.abs(el.currentTime - want) > (playing ? 0.3 : 0.02)) el.currentTime = want;
+    el.playbackRate = c.speed || 1;
+    el.volume = past ? 0 : Math.min(1, Math.max(0, (c.volume ?? 1) * soundAlpha(c)));
+    if (Number.isFinite(want) && Math.abs(el.currentTime - want) > (playing ? 0.3 : 0.02)) el.currentTime = Math.max(0, want);
     if (playing && el.paused && !el.ended) el.play().catch(() => {});
     if (!playing && !el.paused) el.pause();
   }
   for (const [id, el] of players)
-    if (el.pause && !project.clips.some(c => c.id === id)) el.pause();
+    if (el.pause && !project.clips.some(c => c.id === id)) { try { el.pause(); el.removeAttribute('src'); el.load?.(); } catch {} players.delete(id); }
 }
 
 function soundAlpha(c) {
@@ -559,7 +575,8 @@ function renderProps() {
     choice('Design', c.style || 'Classic', Object.fromEntries(Object.keys(TEXT_STYLES).map(k => [k, k])), v => { c.style = v; c.color = ''; });
     choice('Font', c.font || Object.keys(FONTS)[0], FONTS, v => (c.font = v));
     const col = document.createElement('input');
-    col.type = 'color'; col.value = c.color || TEXT_STYLES[c.style || 'Classic'].color;
+    const st = TEXT_STYLES[c.style || 'Classic'] || TEXT_STYLES.Classic;
+    col.type = 'color'; col.value = c.color || st.color;
     field('Own colour', col, v => (c.color = v));
     range('Text size', 'size', 0.04, 0.4, 0.005);
     range('Letter spacing', 'spacing', 0, 0.4, 0.01);
@@ -863,22 +880,24 @@ async function autoCaptions() {
   const c = sel(), m = c && project.media[c.mediaId];
   if (!m || !m.hasAudio) return toast('First select a video or voice clip that has sound');
   if (busy) return toast('Please wait, a tool is still working');
-  busy = true;
+  busy = true; setProgress(0.2);
   try {
     const { id } = await api('/api/captions', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ mediaId: c.mediaId, offset: c.offset, duration: c.duration * c.speed, language: $('lang').value, quality: $('capQuality').value }) });
-    let job;
+    let job, misses = 0;
     do {
       await new Promise(r => setTimeout(r, 1000));
-      job = await api('/api/export/' + id);
-      toast('Making captions… the first time downloads the model and can take many minutes'); clearTimeout(toast.t);
-    } while (job.status === 'running');
+      try { job = await api('/api/export/' + id); misses = 0; } catch (e) { if (++misses > 5) throw e; continue; }
+      setProgress(job.progress || 0.2);
+      toast(job.stage || 'Making captions…'); clearTimeout(toast.t);
+    } while (!job || job.status === 'running');
+    setProgress(0);
     if (job.status === 'error') throw new Error(job.error);
-    if (!job.captions.length) return toast('No speech was found');
+    if (!job.captions || !job.captions.length) return toast('No speech was found');
     const stamp = s => `${Math.floor(s / 3600)}:${Math.floor(s / 60) % 60}:${(s % 60).toFixed(3)}`;
     importSrt(job.captions.map(x => `${stamp(c.start + x.from / c.speed)} --> ${stamp(c.start + Math.min(c.duration, x.to / c.speed))}\n${x.words}`).join('\n\n'));
   } catch (e) { toast(e.message); }
-  finally { busy = false; }
+  finally { busy = false; setProgress(0); }
 }
 
 async function textToSpeech() {
@@ -930,7 +949,7 @@ function renderCards() {
       if (!el) { el = document.createElement('select'); el.id = id; for (const [v, t] of options) el.add(new Option(t, v)); el.value = localStorage.getItem(id) || options[0][0]; el.onchange = () => localStorage.setItem(id, el.value); }
       box.append(el);
     };
-    pick('lang', [['', 'Language: detect'], ['urdu', 'Urdu'], ['english', 'English'], ['hindi', 'Hindi'], ['arabic', 'Arabic'], ['punjabi', 'Punjabi'], ['pashto', 'Pashto'], ['spanish', 'Spanish'], ['french', 'French']]);
+    pick('lang', [['', 'Language: auto (English only)'], ['urdu', 'Urdu'], ['english', 'English'], ['hindi', 'Hindi'], ['arabic', 'Arabic'], ['punjabi', 'Punjabi'], ['pashto', 'Pashto'], ['spanish', 'Spanish'], ['french', 'French']]);
     pick('capQuality', [['fast', 'Fast'], ['better', 'Better (slower)']]);
     card('📝 Auto captions', false, autoCaptions);
     card('⌨️ Import .srt', false, () => $('srt').click());
@@ -1067,9 +1086,13 @@ $('open').onclick = async () => {
     if (!names.length) return toast('No saved projects yet');
     const name = prompt('Type a project name:\n' + names.join('\n'), names[0]);
     if (!name) return;
-    project = await api('/api/projects/' + encodeURIComponent(name));
+    const data = await api('/api/projects/' + encodeURIComponent(name));
+    if (!data || !Array.isArray(data.clips) || typeof data.media !== 'object' || !data.media) throw new Error('This project file is damaged.');
+    project = { ratio: data.ratio || '16:9', bg: /^#[0-9a-f]{6}$/i.test(data.bg || '') ? data.bg : '#000000', clips: data.clips, media: data.media };
     $('name').value = name;
-    past.length = future.length = 0; players.forEach(el => el.pause && el.pause()); players.clear();
+    past.length = future.length = 0;
+    for (const el of players.values()) { try { el.pause?.(); el.removeAttribute('src'); el.load?.(); } catch {} }
+    players.clear();
     selected = null; time = 0;
     renderBin(); refresh();
   } catch (e) { toast(e.message); }
